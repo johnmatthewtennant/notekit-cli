@@ -3885,6 +3885,18 @@ static int cmdTest(id viewContext) {
         else { fprintf(stderr, "  FAIL (link was not rejected)\n"); failed++; }
     }
 
+    fprintf(stderr, "Test: file URL scheme rejected...\n");
+    {
+        NSArray *model = markdownToParaModel(@"[file](FiLe:///tmp/notekit-fixture)");
+        NSDictionary *para = model[0];
+        if ([para[@"text"] isEqualToString:@"[file](FiLe:///tmp/notekit-fixture)"] &&
+            ![para[@"runs"][0] objectForKey:@"link"]) {
+            fprintf(stderr, "  PASS\n"); passed++;
+        } else {
+            fprintf(stderr, "  FAIL (file URL became a link)\n"); failed++;
+        }
+    }
+
     // Test: get --title returns multiple matches
     fprintf(stderr, "Test: get --title multiple matches...\n");
     {

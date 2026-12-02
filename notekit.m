@@ -12,13 +12,12 @@
 
 #include "disclaim.h"
 #include "notekit-version-check.m"
-// Explicit links support app-specific URL schemes. Block script, inline
-// document, and local file links in Markdown and link attributes.
+// Explicit links support local files and app-specific URL schemes.
+// Block script and inline document schemes.
 static BOOL isAllowedLinkScheme(NSURL *url) {
     NSString *scheme = [url.scheme lowercaseString];
     return scheme.length > 0 && ![scheme isEqualToString:@"javascript"] &&
-        ![scheme isEqualToString:@"vbscript"] && ![scheme isEqualToString:@"data"] &&
-        ![scheme isEqualToString:@"file"];
+        ![scheme isEqualToString:@"vbscript"] && ![scheme isEqualToString:@"data"];
 }
 
 #include "notekit-generated.m"

@@ -3461,6 +3461,74 @@ static int cmdTest(id viewContext) {
         [viewContext save:nil];
     }
 
+    fprintf(stderr, "Test: diff round-trip with custom links and formatting...\n");
+    {
+        id note = ((id (*)(id, SEL, id))objc_msgSend)(
+            ICNoteClass, sel_registerName("newEmptyNoteInFolder:"), testFolder);
+        NSString *noteID = noteToDict(note)[@"id"];
+        NSString *url = @"buzz://message?channel=fixture&id=one";
+        NSArray *model = markdownToParaModel(
+            @"# Diff fixture\n## A heading\n- [ ] **Check me**\n"
+             "Leave **bold** and ~~struck~~ alone. Open [Buzz](https://example.com).\n"
+             "Open another [app](https://example.org).\n"
+             "```\nfirst code line\nsecond code line\n```");
+        // Seed native links even when the Markdown parser rejects their schemes.
+        NSMutableArray *seedModel = [NSMutableArray arrayWithArray:model];
+        for (NSUInteger index = 3; index <= 4; index++) {
+            NSMutableDictionary *para = [seedModel[index] mutableCopy];
+            NSMutableArray *runs = [para[@"runs"] mutableCopy];
+            NSMutableDictionary *link = [[runs lastObject] mutableCopy];
+            link[@"link"] = index == 3 ? url : @"other-app:open";
+            runs[runs.count - 1] = link;
+            para[@"runs"] = runs;
+            seedModel[index] = para;
+        }
+        int savedOut = dup(STDOUT_FILENO);
+        int devNull = open("/dev/null", O_WRONLY);
+        dup2(devNull, STDOUT_FILENO); close(devNull);
+        cmdWriteMarkdownFullReplace(note, viewContext, noteID, seedModel, NO, NO);
+        fflush(stdout);
+        dup2(savedOut, STDOUT_FILENO); close(savedOut);
+
+        NSString *before = noteToMarkdownString(note);
+        NSString *checked = [before stringByReplacingOccurrencesOfString:@"- [ ] **Check me**"
+                                                               withString:@"- [x] **Check me**"];
+        NSDictionary *noChange = runCommandAndParseJSON(exePath, [NSString stringWithFormat:
+            @"read-markdown --id '%@' | '%s' write-markdown --diff --dry-run --id '%@'",
+            noteID, exePath, noteID]);
+        NSDictionary *change = runCommandAndParseJSON(exePath, [NSString stringWithFormat:
+            @"read-markdown --id '%@' | sed 's/^- \\[ \\] /- [x] /' | '%s' write-markdown --diff --id '%@'",
+            noteID, exePath, noteID]);
+        BOOL roundTripOK = [before containsString:[NSString stringWithFormat:@"[Buzz](%@)", url]] &&
+            [before containsString:@"[app](other-app:open)"] &&
+            [noChange[@"mutations"] isEqual:@[]] &&
+            [change[@"paragraphsModified"] isEqual:@1] &&
+            [change[@"paragraphsInserted"] isEqual:@0] &&
+            [change[@"paragraphsDeleted"] isEqual:@0] &&
+            [change[@"content"] isEqualToString:checked];
+        if (roundTripOK) { fprintf(stderr, "  PASS\n"); passed++; }
+        else {
+            fprintf(stderr, "  FAIL (unchanged mutations: %s, checkbox mutations: %s)\n",
+                [[noChange[@"mutations"] description] UTF8String],
+                [[change[@"mutations"] description] UTF8String]);
+            failed++;
+        }
+
+        deleteNote(note, viewContext);
+        [viewContext save:nil];
+    }
+
+    fprintf(stderr, "Test: Markdown links accept custom URL schemes...\n");
+    {
+        NSArray *model = markdownToParaModel(@"[Buzz](buzz://message?id=one) and [app](other-app:open)");
+        NSArray *runs = model[0][@"runs"];
+        if ([[runs valueForKey:@"link"] isEqual:@[@"buzz://message?id=one", @"other-app:open"]]) {
+            fprintf(stderr, "  PASS\n"); passed++;
+        } else {
+            fprintf(stderr, "  FAIL (custom links were demoted to text)\n"); failed++;
+        }
+    }
+
     // Test: write-markdown text change (in-process)
     fprintf(stderr, "Test: write-markdown text change...\n");
     {

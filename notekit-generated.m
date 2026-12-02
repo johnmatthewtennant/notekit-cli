@@ -1017,12 +1017,9 @@ static int cmdSetAttr(id viewContext, NSString *identifier,
             if (!linkURL) {
                 errorExit([NSString stringWithFormat:@"Invalid URL: %@", linkStr]);
             }
-            NSString *scheme = [linkURL.scheme lowercaseString];
-            if (!scheme || (![scheme isEqualToString:@"http"] &&
-                            ![scheme isEqualToString:@"https"] &&
-                            ![scheme isEqualToString:@"mailto"])) {
+            if (!isAllowedLinkScheme(linkURL)) {
                 errorExit([NSString stringWithFormat:
-                    @"Unsupported URL scheme '%@'. Allowed: http, https, mailto", scheme ?: @"(none)"]);
+                    @"Unsupported URL scheme '%@'", linkURL.scheme ?: @"(none)"]);
             }
         }
         // If linkStr.length == 0, linkURL stays nil => link will be removed

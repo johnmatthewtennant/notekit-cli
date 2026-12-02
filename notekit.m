@@ -12,6 +12,14 @@
 
 #include "disclaim.h"
 #include "notekit-version-check.m"
+// Explicit links support app-specific URL schemes. Keep executable and
+// inline-document schemes out of user-supplied Markdown and link attributes.
+static BOOL isAllowedLinkScheme(NSURL *url) {
+    NSString *scheme = [url.scheme lowercaseString];
+    return scheme.length > 0 && ![scheme isEqualToString:@"javascript"] &&
+        ![scheme isEqualToString:@"vbscript"] && ![scheme isEqualToString:@"data"];
+}
+
 #include "notekit-generated.m"
 #include "notekit-handwritten.m"
 #include "notekit-tests.m"

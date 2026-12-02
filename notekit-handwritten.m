@@ -490,14 +490,6 @@ static NSString *colorHexFromSpanTag(NSString *tag) {
     return normalized;
 }
 
-static BOOL isAllowedLinkScheme(NSURL *url) {
-    NSString *scheme = [url.scheme lowercaseString];
-    return [scheme isEqualToString:@"http"] ||
-           [scheme isEqualToString:@"https"] ||
-           [scheme isEqualToString:@"mailto"] ||
-           [scheme isEqualToString:@"applenotes"];
-}
-
 // Helper: emit a paragraph from accumulated text/runs into paragraphs array
 static void emitParagraph(NSMutableArray *paragraphs, NSString *text, NSArray *runs,
                           NSInteger style, NSUInteger indent, BOOL todoDone, NSString *uuid) {
@@ -730,9 +722,8 @@ static BOOL paraStyleIsList(NSInteger style) {
 //
 // When blankLineSeparators is NO (the historical default used by
 // read-markdown / write-markdown round-trip), paragraphs are joined with a
-// single \n; an extra \n is added before headings unless the previous
-// paragraph was a blank body paragraph.  Empty body paragraphs emit their
-// own \n so the user-supplied blank-line structure is preserved.
+// single \n. Empty body paragraphs emit their own \n, preserving the
+// original blank-line structure without introducing new paragraphs.
 //
 // When blankLineSeparators is YES (used by the export pipeline), paragraphs
 // are joined with a blank line (\n\n) by default — except between two
@@ -774,18 +765,7 @@ static NSString *paraModelToMarkdown(NSArray *paragraphs, BOOL blankLineSeparato
             // Tight mode: separator goes before code blocks too (the style==4
             // branch below historically had its own "if (i > 0) \n" — that
             // is now consolidated here).
-            if (i > 0) {
-                [output appendString:@"\n"];
-                if (style == 0 || style == 1 || style == 2) {
-                    NSDictionary *prev = paragraphs[i - 1];
-                    NSInteger prevStyle = [prev[@"style"] integerValue];
-                    NSString *prevText = prev[@"text"];
-                    BOOL prevWasBlank = (prevStyle == 3 && prevText.length == 0);
-                    if (!prevWasBlank) {
-                        [output appendString:@"\n"];
-                    }
-                }
-            }
+            if (i > 0) [output appendString:@"\n"];
         }
 
         // Handle code block paragraphs (style 4) — no markdown escaping
@@ -879,9 +859,9 @@ static NSString *paraModelToMarkdown(NSArray *paragraphs, BOOL blankLineSeparato
                 // Apply link wrapping
                 if (run[@"link"]) {
                     NSString *linkURL = run[@"link"];
-                    // If display text equals URL (before escaping), output bare URL
-                    if ([runText isEqualToString:linkURL] ||
-                        [unescapeMarkdown(escaped) isEqualToString:linkURL]) {
+                    // Only emit bare links for schemes the Markdown parser autolinks.
+                    if (([linkURL hasPrefix:@"https://"] || [linkURL hasPrefix:@"http://"] ||
+                         [linkURL hasPrefix:@"mailto:"]) && [runText isEqualToString:linkURL]) {
                         escaped = linkURL;
                     } else {
                         escaped = [NSString stringWithFormat:@"[%@](%@)", escaped, linkURL];
@@ -1576,6 +1556,22 @@ static NSString *paraSignature(NSDictionary *para) {
         text];
 }
 
+// Match checklist paragraphs by their content so a checkmark change is a
+// modification at the existing paragraph, rather than a deletion and insertion.
+static NSString *diffParaSignature(NSDictionary *para) {
+    NSMutableString *text = nil;
+    for (NSDictionary *run in [para[@"runs"] reverseObjectEnumerator]) {
+        NSString *display = run[@"noteLinkDisplayText"];
+        if (display) {
+            if (!text) text = [NSMutableString stringWithString:para[@"text"]];
+            NSRange range = NSMakeRange([run[@"start"] unsignedIntegerValue],
+                                        [run[@"length"] unsignedIntegerValue]);
+            [text replaceCharactersInRange:range withString:display];
+        }
+    }
+    return [NSString stringWithFormat:@"%@|%@|%@", para[@"style"], para[@"indent"], normalizeParaText(text ?: para[@"text"])];
+}
+
 // Compare inline runs for equality
 static BOOL inlineRunsEqual(NSArray *a, NSArray *b) {
     if (!a && !b) return YES;
@@ -1756,17 +1752,15 @@ static NSInteger applyInlineRuns(id ms, id note, id viewContext, NSDictionary *n
     return runDelta;
 }
 
-static BOOL modelHasColorRuns(NSArray *model) {
-    for (NSDictionary *para in model) {
-        for (NSDictionary *run in para[@"runs"]) {
-            if (run[@"color"]) return YES;
+static void applyColorRunsFromModel(id note, id viewContext, NSArray *model, NSIndexSet *changed) {
+    BOOL hasColor = NO;
+    for (NSUInteger i = 0; i < model.count && !hasColor; i++) {
+        if (changed && ![changed containsIndex:i]) continue;
+        for (NSDictionary *run in model[i][@"runs"]) {
+            if (run[@"color"]) { hasColor = YES; break; }
         }
     }
-    return NO;
-}
-
-static void applyColorRunsFromModel(id note, id viewContext, NSArray *model) {
-    if (!modelHasColorRuns(model)) return;
+    if (!hasColor) return;
 
     id doc = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("document"));
     id ms = ((id (*)(id, SEL))objc_msgSend)(doc, sel_registerName("mergeableString"));
@@ -1788,6 +1782,8 @@ static void applyColorRunsFromModel(id note, id viewContext, NSArray *model) {
             searchStart = MIN(msStr.length, searchStart + text.length + 1);
             continue;
         }
+        searchStart = paraRange.location + paraRange.length;
+        if (changed && ![changed containsIndex:i]) continue;
         for (NSDictionary *run in para[@"runs"]) {
             NSString *colorHex = run[@"color"];
             if (!colorHex) continue;
@@ -1816,7 +1812,6 @@ static void applyColorRunsFromModel(id note, id viewContext, NSArray *model) {
                 idx = segEnd;
             }
         }
-        searchStart = paraRange.location + paraRange.length;
     }
 
     ((void (*)(id, SEL, NSUInteger, NSRange, NSInteger))objc_msgSend)(
@@ -2011,7 +2006,7 @@ static int cmdWriteMarkdownFullReplace(id note, id viewContext, NSString *identi
     if (error) {
         errorExit([NSString stringWithFormat:@"Save error: %@", error]);
     }
-    applyColorRunsFromModel(note, viewContext, newModel);
+    applyColorRunsFromModel(note, viewContext, newModel, nil);
 
     // Print summary with readback
     NSMutableDictionary *summary = [NSMutableDictionary dictionary];
@@ -2021,6 +2016,50 @@ static int cmdWriteMarkdownFullReplace(id note, id viewContext, NSString *identi
     summary[@"content"] = noteToMarkdownString(note);
     printJSON(summary);
     return 0;
+}
+
+static BOOL diffParagraphsEqual(NSDictionary *oldPara, NSDictionary *newPara) {
+    // Native attribute runs can split at CRDT boundaries and include
+    // unformatted gaps. Their Markdown can still be identical.
+    return paragraphsEqual(oldPara, newPara) ||
+        [paraModelToMarkdown(@[oldPara], NO) isEqualToString:paraModelToMarkdown(@[newPara], NO)];
+}
+
+static BOOL isChecklistToggle(NSDictionary *oldPara, NSDictionary *newPara) {
+    if ([oldPara[@"style"] integerValue] != 103 ||
+        [oldPara[@"todoChecked"] isEqual:newPara[@"todoChecked"]]) return NO;
+    NSMutableDictionary *checked = [oldPara mutableCopy];
+    checked[@"todoChecked"] = newPara[@"todoChecked"];
+    BOOL result = diffParagraphsEqual(checked, newPara);
+    [checked release];
+    return result;
+}
+
+static void applyChecklistToggle(id ms, NSRange range, BOOL done) {
+    NSUInteger end = NSMaxRange(range);
+    for (NSUInteger offset = range.location; offset < end;) {
+        NSRange effective;
+        NSDictionary *attrs = ((id (*)(id, SEL, NSUInteger, NSRange *))objc_msgSend)(
+            ms, sel_registerName("attributesAtIndex:effectiveRange:"), offset, &effective);
+        NSUInteger next = MIN(NSMaxRange(effective), end);
+        id style = attrs[@"TTStyle"];
+        if (style && ((NSInteger (*)(id, SEL))objc_msgSend)(style, sel_registerName("style")) == 103) {
+            id todo = ((id (*)(id, SEL))objc_msgSend)(style, sel_registerName("todo"));
+            id identifier = todo ? ((id (*)(id, SEL))objc_msgSend)(todo, sel_registerName("uuid")) : [NSUUID UUID];
+            id updatedTodo = ((id (*)(id, SEL, id, BOOL))objc_msgSend)(
+                [ICTTTodoClass alloc], sel_registerName("initWithIdentifier:done:"), identifier, done);
+            id updatedStyle = [style mutableCopy];
+            ((void (*)(id, SEL, id))objc_msgSend)(updatedStyle, sel_registerName("setTodo:"), updatedTodo);
+            NSMutableDictionary *updatedAttrs = [attrs mutableCopy];
+            updatedAttrs[@"TTStyle"] = updatedStyle;
+            ((void (*)(id, SEL, id, NSRange))objc_msgSend)(
+                ms, sel_registerName("setAttributes:range:"), updatedAttrs, NSMakeRange(offset, next - offset));
+            [updatedAttrs release];
+            [updatedStyle release];
+            [updatedTodo release];
+        }
+        offset = next;
+    }
 }
 
 // Diff-based write: compute LCS diff and apply incremental mutations.
@@ -2040,11 +2079,24 @@ static int cmdWriteMarkdownDiff(id note, id viewContext, NSString *identifier,
         [filteredOld addObject:para];
     }
 
+    // Notes stores each line in a fenced block as a separate paragraph.
+    NSMutableArray *diffModel = [NSMutableArray array];
+    for (NSDictionary *para in newModel) {
+        if ([para[@"style"] integerValue] == 4) {
+            for (NSString *line in [para[@"text"] componentsSeparatedByString:@"\n"]) {
+                [diffModel addObject:@{@"style": @4, @"indent": @0, @"text": line}];
+            }
+        } else {
+            [diffModel addObject:para];
+        }
+    }
+    newModel = diffModel;
+
     // Build signatures
     NSMutableArray *oldSigs = [NSMutableArray array];
-    for (NSDictionary *p in filteredOld) [oldSigs addObject:paraSignature(p)];
+    for (NSDictionary *p in filteredOld) [oldSigs addObject:diffParaSignature(p)];
     NSMutableArray *newSigs = [NSMutableArray array];
-    for (NSDictionary *p in newModel) [newSigs addObject:paraSignature(p)];
+    for (NSDictionary *p in newModel) [newSigs addObject:diffParaSignature(p)];
 
     // Compute LCS
     NSArray *lcsPairs = computeLCS(oldSigs, newSigs);
@@ -2078,7 +2130,9 @@ static int cmdWriteMarkdownDiff(id note, id viewContext, NSString *identifier,
             if (!pair) continue;
             NSUInteger oldIdx = [pair[0] unsignedIntegerValue];
             if (oldIdx >= filteredOld.count) continue;
-            if (!paragraphsEqual(filteredOld[oldIdx], newModel[j])) {
+            NSDictionary *oldPara = filteredOld[oldIdx];
+            NSDictionary *newPara = newModel[j];
+            if (!diffParagraphsEqual(oldPara, newPara)) {
                 [mutations addObject:@{@"type": @"modify", @"oldIndex": @(oldIdx),
                     @"newIndex": @(j), @"oldText": filteredOld[oldIdx][@"text"],
                     @"newText": newModel[j][@"text"]}];
@@ -2262,6 +2316,13 @@ static int cmdWriteMarkdownDiff(id note, id viewContext, NSString *identifier,
             NSDictionary *newPara = op[@"newPara"];
             NSDictionary *oldPara = op[@"oldPara"];
             NSUInteger paraLen = [op[@"len"] unsignedIntegerValue];
+            if (isChecklistToggle(oldPara, newPara)) {
+                NSUInteger end = pos + paraLen;
+                BOOL hasNewline = end < fullText.length && [fullText characterAtIndex:end] == '\n';
+                applyChecklistToggle(ms, NSMakeRange(pos, paraLen + hasNewline),
+                                     [newPara[@"todoChecked"] boolValue]);
+                continue;
+            }
             NSString *newText = newPara[@"text"];
             NSString *oldText = oldPara[@"text"];
 
@@ -2382,7 +2443,12 @@ static int cmdWriteMarkdownDiff(id note, id viewContext, NSString *identifier,
     if (error) {
         errorExit([NSString stringWithFormat:@"Save error: %@", error]);
     }
-    applyColorRunsFromModel(note, viewContext, newModel);
+    NSMutableIndexSet *changed = [NSMutableIndexSet indexSet];
+    for (NSDictionary *mutation in mutations) {
+        NSNumber *newIndex = mutation[@"newIndex"];
+        if (newIndex) [changed addIndex:newIndex.unsignedIntegerValue];
+    }
+    applyColorRunsFromModel(note, viewContext, newModel, changed);
 
     summary[@"content"] = noteToMarkdownString(note);
     printJSON(summary);
